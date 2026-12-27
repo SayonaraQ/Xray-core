@@ -14,6 +14,7 @@ This is not an official Xray release. Report upstream bugs to upstream.
 | `scripts/build-linux.sh DIR OUT` | `Xray-linux-64.zip`, `Xray-linux-arm64-v8a.zip` and `.dgst` files, laid out as upstream |
 | `scripts/build-aar.sh DIR OUT` | `libXray.aar` (needs the Android SDK with the NDK from `versions.env`) |
 | `scripts/test-core.sh DIR` | upstream tests for the packages we rely on |
+| `scripts/release.sh` | all of the above, then `--publish` uploads a release |
 | `tests/` | checks for the scripts and for what they produce |
 
 A release tag is the upstream tag plus our revision: `v26.12.22-nc.1`.
