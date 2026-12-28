@@ -1,2 +1,3 @@
 # Patches applied on top of the pinned sources, one path per line, in order.
 # xray-core/*.patch goes to Xray-core, libxray/*.patch goes to libXray.
+libxray/0001-fetch.patch

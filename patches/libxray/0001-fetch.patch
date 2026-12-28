@@ -1,0 +1,368 @@
+Fetch through the running core
+
+Upstream: none, this is our own method and is not meant for upstream.
+Why: when a network lets only the tunnel through, the app has to update its subscription and itself
+  through the running core. The alternative is a local port, which other apps can find.
+Test: xray/fetch_test.go (go test ./xray -run Fetch).
+Remove when: libXray can send a request through the running instance itself.
+On the wire: nothing new, the request looks like any other traffic of the tunnel.
+
+diff --git a/invoke.go b/invoke.go
+index 6156973..6fbd23d 100644
+--- a/invoke.go
++++ b/invoke.go
+@@ -68,6 +68,8 @@ func Invoke(requestJSON string) string {
+ 		return encodeInvokeResponse(&GetXrayStateResponse{Running: xray.GetXrayState()}, nil)
+ 	case LibXrayMethodResetConnections:
+ 		return invokeResetConnections(request.Payload)
++	case LibXrayMethodFetch:
++		return invokeFetch(request.Payload)
+ 	default:
+ 		return encodeInvokeResponse(nil, errors.New("unknown method"))
+ 	}
+@@ -276,3 +278,21 @@ func invokeResetConnections(payload json.RawMessage) string {
+ 		Canceled: result.Canceled,
+ 	}, nil)
+ }
++
++func invokeFetch(payload json.RawMessage) string {
++	request, err := decodePayload[FetchRequest](payload)
++	if err != nil {
++		return encodeInvokeResponse(nil, err)
++	}
++	result, err := xray.Fetch(xray.FetchRequest{
++		URL:      request.URL,
++		Headers:  request.Headers,
++		Timeout:  request.Timeout,
++		Path:     request.Path,
++		MaxBytes: request.MaxBytes,
++	})
++	if err != nil {
++		return encodeInvokeResponse(nil, err)
++	}
++	return encodeInvokeResponse(&FetchResponse{Status: result.Status, Headers: result.Headers}, nil)
++}
+diff --git a/invoke_model.go b/invoke_model.go
+index ca2ce43..a0f2b80 100644
+--- a/invoke_model.go
++++ b/invoke_model.go
+@@ -24,6 +24,7 @@ const (
+ 	LibXrayMethodXrayVersion                 LibXrayMethod = "xrayVersion"
+ 	LibXrayMethodGetXrayState                LibXrayMethod = "getXrayState"
+ 	LibXrayMethodResetConnections            LibXrayMethod = "resetConnections"
++	LibXrayMethodFetch                       LibXrayMethod = "fetch"
+ )
+ 
+ type LibXrayInvokeRequest struct {
+@@ -140,3 +141,16 @@ type ResetConnectionsResponse struct {
+ 	Kept     int `json:"kept"`
+ 	Canceled int `json:"canceled"`
+ }
++
++type FetchRequest struct {
++	URL      string            `json:"url,omitempty"`
++	Headers  map[string]string `json:"headers,omitempty"`
++	Timeout  int               `json:"timeout,omitempty"`
++	Path     string            `json:"path,omitempty"`
++	MaxBytes int64             `json:"maxBytes,omitempty"`
++}
++
++type FetchResponse struct {
++	Status  int               `json:"status"`
++	Headers map[string]string `json:"headers"`
++}
+diff --git a/xray/fetch.go b/xray/fetch.go
+new file mode 100644
+index 0000000..ca0a625
+--- /dev/null
++++ b/xray/fetch.go
+@@ -0,0 +1,130 @@
++package xray
++
++import (
++	"context"
++	"crypto/tls"
++	"crypto/x509"
++	"errors"
++	"io"
++	"net"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strings"
++	"time"
++
++	xrayNet "github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/session"
++	"github.com/xtls/xray-core/core"
++)
++
++// FetchInboundTag is the inbound the routing rules of the config see for these requests.
++const FetchInboundTag = "nullcore-fetch"
++
++type FetchRequest struct {
++	URL      string
++	Headers  map[string]string
++	Timeout  int
++	Path     string
++	MaxBytes int64
++}
++
++type FetchResult struct {
++	Status  int
++	Headers map[string]string
++}
++
++// fetchRoots gives nil where the system's own list is right.
++var fetchRoots = systemRoots
++
++// Fetch makes one HTTPS request through the running core, without a local port.
++// The body goes to a file: it may be an APK. A redirect is an answer like any other.
++func Fetch(request FetchRequest) (FetchResult, error) {
++	if !strings.HasPrefix(request.URL, "https://") {
++		return FetchResult{}, errors.New("fetch URL must be an HTTPS URL")
++	}
++	if request.Timeout <= 0 || request.MaxBytes <= 0 || request.Path == "" {
++		return FetchResult{}, errors.New("fetch needs a timeout, a size limit and a path")
++	}
++	// The lock is not kept: a request must not delay a stop. A closed core ends its connections.
++	coreServerMu.Lock()
++	server := coreServer
++	coreServerMu.Unlock()
++	if server == nil {
++		return FetchResult{}, errors.New("fetch needs a running Xray instance")
++	}
++
++	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(request.Timeout)*time.Second)
++	defer cancel()
++	transport := &http.Transport{
++		DisableKeepAlives: true,
++		ForceAttemptHTTP2: true,
++		TLSClientConfig:   &tls.Config{RootCAs: fetchRoots()},
++		DialContext: func(ctx context.Context, _, address string) (net.Conn, error) {
++			destination, err := xrayNet.ParseDestination("tcp:" + address)
++			if err != nil {
++				return nil, err
++			}
++			return core.Dial(session.ContextWithInbound(ctx, &session.Inbound{Tag: FetchInboundTag}), server, destination)
++		},
++	}
++	defer transport.CloseIdleConnections()
++
++	outgoing, err := http.NewRequestWithContext(ctx, http.MethodGet, request.URL, nil)
++	if err != nil {
++		return FetchResult{}, err
++	}
++	for name, value := range request.Headers {
++		outgoing.Header.Set(name, value)
++	}
++	response, err := transport.RoundTrip(outgoing)
++	if err != nil {
++		return FetchResult{}, err
++	}
++	defer response.Body.Close()
++	if err := saveBody(response.Body, request.Path, request.MaxBytes); err != nil {
++		return FetchResult{}, err
++	}
++
++	result := FetchResult{Status: response.StatusCode, Headers: make(map[string]string, len(response.Header))}
++	for name, values := range response.Header {
++		result.Headers[strings.ToLower(name)] = values[len(values)-1]
++	}
++	return result, nil
++}
++
++func saveBody(body io.Reader, path string, limit int64) (err error) {
++	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
++	if err != nil {
++		return err
++	}
++	defer func() {
++		err = errors.Join(err, file.Close())
++		if err != nil {
++			_ = os.Remove(path)
++		}
++	}()
++	written, err := io.Copy(file, io.LimitReader(body, limit+1))
++	if err == nil && written > limit {
++		err = errors.New("the answer is too large")
++	}
++	return err
++}
++
++// systemRoots reads the certificates Android itself ships. Go would also trust the ones a user
++// or an administrator has added, which apps do not.
++func systemRoots() *x509.CertPool {
++	for _, directory := range []string{"/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts"} {
++		files, _ := filepath.Glob(filepath.Join(directory, "*"))
++		pool, found := x509.NewCertPool(), false
++		for _, file := range files {
++			if text, err := os.ReadFile(file); err == nil && pool.AppendCertsFromPEM(text) {
++				found = true
++			}
++		}
++		if found {
++			return pool
++		}
++	}
++	return nil
++}
+diff --git a/xray/fetch_test.go b/xray/fetch_test.go
+new file mode 100644
+index 0000000..029feca
+--- /dev/null
++++ b/xray/fetch_test.go
+@@ -0,0 +1,153 @@
++package xray
++
++import (
++	"crypto/x509"
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++)
++
++// startFetchCore runs a core where only requests tagged FetchInboundTag leave; everything else is dropped.
++func startFetchCore(t *testing.T) {
++	t.Helper()
++	config := fmt.Sprintf(`{
++		"log": {"loglevel": "none"},
++		"outbounds": [{"protocol": "blackhole", "tag": "block"}, {"protocol": "freedom", "tag": "out"}],
++		"routing": {"rules": [{"inboundTag": [%q], "outboundTag": "out"}]}
++	}`, FetchInboundTag)
++	if err := RunXray(config); err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = StopXray() })
++}
++
++func startFetchTarget(t *testing.T, handler http.HandlerFunc) *httptest.Server {
++	t.Helper()
++	server := httptest.NewTLSServer(handler)
++	pool := x509.NewCertPool()
++	pool.AddCert(server.Certificate())
++	previous := fetchRoots
++	fetchRoots = func() *x509.CertPool { return pool }
++	t.Cleanup(func() {
++		fetchRoots = previous
++		server.Close()
++	})
++	return server
++}
++
++func fetchRequest(t *testing.T, url string) FetchRequest {
++	return FetchRequest{URL: url, Timeout: 5, Path: filepath.Join(t.TempDir(), "body"), MaxBytes: 1024}
++}
++
++func TestFetchGoesThroughTheRunningCore(t *testing.T) {
++	startFetchCore(t)
++	target := startFetchTarget(t, func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("X-Echo", r.Header.Get("User-Agent"))
++		w.WriteHeader(http.StatusAccepted)
++		_, _ = io.WriteString(w, "hello")
++	})
++	request := fetchRequest(t, target.URL+"/sub")
++	request.Headers = map[string]string{"User-Agent": "NullCore/1"}
++
++	result, err := Fetch(request)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if result.Status != http.StatusAccepted || result.Headers["x-echo"] != "NullCore/1" {
++		t.Fatalf("got %+v", result)
++	}
++	body, _ := os.ReadFile(request.Path)
++	if string(body) != "hello" {
++		t.Fatalf("body = %q", body)
++	}
++}
++
++func TestFetchNeedsARunningCore(t *testing.T) {
++	if _, err := Fetch(fetchRequest(t, "https://example.org/")); err == nil {
++		t.Fatal("no error without a core")
++	}
++}
++
++func TestFetchDoesNotFollowRedirects(t *testing.T) {
++	startFetchCore(t)
++	target := startFetchTarget(t, func(w http.ResponseWriter, r *http.Request) {
++		if r.URL.Path == "/other" {
++			t.Error("the redirect was followed")
++		}
++		http.Redirect(w, r, "/other", http.StatusFound)
++	})
++	result, err := Fetch(fetchRequest(t, target.URL+"/sub"))
++	if err != nil || result.Status != http.StatusFound {
++		t.Fatalf("got %+v, %v", result, err)
++	}
++}
++
++func TestFetchStopsAtTheSizeLimitAndLeavesNoFile(t *testing.T) {
++	startFetchCore(t)
++	target := startFetchTarget(t, func(w http.ResponseWriter, r *http.Request) {
++		_, _ = io.WriteString(w, strings.Repeat("x", 2000))
++	})
++	request := fetchRequest(t, target.URL)
++	if _, err := Fetch(request); err == nil {
++		t.Fatal("no error for a long answer")
++	}
++	if _, err := os.Stat(request.Path); !os.IsNotExist(err) {
++		t.Fatalf("the file is left: %v", err)
++	}
++}
++
++func TestFetchAcceptsOnlyHTTPS(t *testing.T) {
++	startFetchCore(t)
++	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { t.Error("asked in the clear") }))
++	defer target.Close()
++	if _, err := Fetch(fetchRequest(t, target.URL)); err == nil {
++		t.Fatal("no error for http")
++	}
++}
++
++func TestFetchRefusesAnUnknownCertificate(t *testing.T) {
++	startFetchCore(t)
++	target := startFetchTarget(t, func(w http.ResponseWriter, r *http.Request) { t.Error("the request was sent") })
++	fetchRoots = x509.NewCertPool
++	if _, err := Fetch(fetchRequest(t, target.URL)); err == nil {
++		t.Fatal("no error for an unknown certificate")
++	}
++}
++
++func TestFetchEndsInTimeAndDoesNotHoldTheCore(t *testing.T) {
++	startFetchCore(t)
++	started := make(chan struct{}, 1)
++	release := make(chan struct{})
++	target := startFetchTarget(t, func(w http.ResponseWriter, r *http.Request) {
++		started <- struct{}{}
++		<-release
++	})
++	defer close(release)
++	request := fetchRequest(t, target.URL)
++	request.Timeout = 2
++	done := make(chan error, 1)
++	go func() {
++		_, err := Fetch(request)
++		done <- err
++	}()
++	<-started
++
++	begin := time.Now()
++	if !GetXrayState() || time.Since(begin) > time.Second {
++		t.Fatal("the core is locked by a request")
++	}
++	select {
++	case err := <-done:
++		if err == nil {
++			t.Fatal("no error after the timeout")
++		}
++	case <-time.After(5 * time.Second):
++		t.Fatal("the timeout did not work")
++	}
++}
