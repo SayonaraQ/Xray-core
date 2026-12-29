@@ -1,0 +1,540 @@
+Ping one by one
+
+Upstream: none, this is our own method and is not meant for upstream.
+Why: pingBatch takes five servers and answers after the slowest of them, so one dead server hides the
+  numbers of the others for the whole timeout. The app shows each number as soon as it is known.
+Test: xray/ping_each_test.go, ping_each_test.go (go test . ./xray -run PingEach).
+Remove when: libXray reports the results of a ping one by one itself.
+On the wire: nothing new, the same requests as pingBatch or a GET of the same page.
+
+diff --git a/ping_each.go b/ping_each.go
+new file mode 100644
+index 0000000..1037eb0
+--- /dev/null
++++ b/ping_each.go
+@@ -0,0 +1,45 @@
++package libXray
++
++import (
++	"encoding/json"
++	"errors"
++
++	"github.com/xtls/libxray/xray"
++)
++
++type PingEachRequest struct {
++	Configs []PingBatchItemRequest `json:"configs,omitempty"`
++	Timeout int                    `json:"timeout,omitempty"`
++	URL     string                 `json:"url,omitempty"`
++	Full    bool                   `json:"full,omitempty"`
++}
++
++// PingListener learns each result as soon as it is known.
++type PingListener interface {
++	// OnPing receives the place in the request and milliseconds, or -1 for no
++	// answer. The calls come one after another.
++	OnPing(index int, delay int)
++}
++
++// PingEach measures the outbounds of a PingEachRequest and returns after the
++// last result. Like pingBatch, it needs a process without a managed instance.
++func PingEach(requestJSON string, listener PingListener) error {
++	if listener == nil {
++		return errors.New("ping listener is nil")
++	}
++	var request PingEachRequest
++	if err := json.Unmarshal([]byte(requestJSON), &request); err != nil {
++		return err
++	}
++	items := make([]xray.PingBatchItem, len(request.Configs))
++	for i, config := range request.Configs {
++		items[i] = xray.PingBatchItem{XrayJSON: config.XrayJson, OutboundTag: config.OutboundTag}
++	}
++	return xray.PingEach(items, request.Timeout, request.URL, request.Full, func(index int, result xray.PingBatchResult) {
++		delay := -1
++		if result.Success {
++			delay = int(result.Delay)
++		}
++		listener.OnPing(index, delay)
++	})
++}
+diff --git a/ping_each_test.go b/ping_each_test.go
+new file mode 100644
+index 0000000..bff1289
+--- /dev/null
++++ b/ping_each_test.go
+@@ -0,0 +1,37 @@
++package libXray
++
++import (
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++)
++
++type pingRecorder map[int]int
++
++func (r pingRecorder) OnPing(index int, delay int) { r[index] = delay }
++
++func TestPingEachTellsTheListener(t *testing.T) {
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) }))
++	defer server.Close()
++	request, err := json.Marshal(PingEachRequest{
++		Configs: []PingBatchItemRequest{
++			{XrayJson: `{"outbounds":[{"protocol":"freedom","tag":"proxy"}]}`},
++			{XrayJson: `{"outbounds":[{"protocol":"freedom","tag":"direct"},{"protocol":"blackhole","tag":"hole"}]}`, OutboundTag: "hole"},
++		},
++		Timeout: 1, URL: server.URL,
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	seen := pingRecorder{}
++	if err := PingEach(string(request), seen); err != nil {
++		t.Fatal(err)
++	}
++	if len(seen) != 2 || seen[0] < 0 || seen[0] > 1000 || seen[1] != -1 {
++		t.Fatalf("%v", seen)
++	}
++	if PingEach("nonsense", seen) == nil || PingEach(string(request), nil) == nil {
++		t.Fatal("accepted")
++	}
++}
+diff --git a/xray/ping_batch.go b/xray/ping_batch.go
+index 58dd80e..cf9127d 100644
+--- a/xray/ping_batch.go
++++ b/xray/ping_batch.go
+@@ -10,7 +10,6 @@ import (
+ 	"net/http"
+ 	"net/url"
+ 	"strings"
+-	"sync"
+ 	"sync/atomic"
+ 	"time"
+ 
+@@ -72,20 +71,40 @@ func pingBatch(
+ 	if err := validatePingBatchRequest(items, timeout, targetURL); err != nil {
+ 		return nil, err
+ 	}
++	results := make([]PingBatchResult, len(items))
++	err := pingItems(items, len(items),
++		func(server *core.Instance, outboundTag string) PingBatchResult {
++			return probeOutbound(server, outboundTag, timeout, targetURL, warm)
++		},
++		func(index int, result PingBatchResult) { results[index] = result },
++	)
++	if err != nil {
++		return nil, err
++	}
++	return results, nil
++}
++
++// pingItems probes up to workerCount items at a time and reports each result
++// once, from this goroutine, as soon as it is known.
++func pingItems(
++	items []PingBatchItem,
++	workerCount int,
++	probe func(server *core.Instance, outboundTag string) PingBatchResult,
++	report func(index int, result PingBatchResult),
++) error {
+ 	coreServerMu.Lock()
+ 	defer coreServerMu.Unlock()
+ 	if coreServer != nil {
+-		return nil, errors.New("pingBatch requires an isolated process without a managed Xray instance")
++		return errors.New("pingBatch requires an isolated process without a managed Xray instance")
+ 	}
+ 
+-	results := make([]PingBatchResult, len(items))
+ 	prepared := make([]preparedPingItem, 0, len(items))
+ 	mergedOutbounds := make([]conf.OutboundDetourConfig, 0, len(items))
+ 
+ 	for index, item := range items {
+ 		outbounds, err := readPingOutbounds(item.XrayJSON)
+ 		if err != nil {
+-			results[index] = failedPingBatchResult(nodep.PingDelayError, err)
++			report(index, failedPingBatchResult(nodep.PingDelayError, err))
+ 			continue
+ 		}
+ 
+@@ -95,7 +114,7 @@ func pingBatch(
+ 			index,
+ 		)
+ 		if err != nil {
+-			results[index] = failedPingBatchResult(nodep.PingDelayError, err)
++			report(index, failedPingBatchResult(nodep.PingDelayError, err))
+ 			continue
+ 		}
+ 		prepared = append(prepared, preparedPingItem{
+@@ -106,41 +125,37 @@ func pingBatch(
+ 	}
+ 
+ 	if len(prepared) == 0 {
+-		return results, nil
++		return nil
+ 	}
+ 
+ 	server, err := startPingBatchServer(mergedOutbounds)
+ 	if err != nil {
+-		return nil, err
++		return err
+ 	}
+ 	defer server.Close()
+ 
+-	workerCount := len(prepared)
+-	jobs := make(chan preparedPingItem)
+-	var workers sync.WaitGroup
+-	workers.Add(workerCount)
+-	for range workerCount {
++	type indexedResult struct {
++		index  int
++		result PingBatchResult
++	}
++	jobs := make(chan preparedPingItem, len(prepared))
++	for _, item := range prepared {
++		jobs <- item
++	}
++	close(jobs)
++	results := make(chan indexedResult)
++	for range min(workerCount, len(prepared)) {
+ 		go func() {
+-			defer workers.Done()
+ 			for item := range jobs {
+-				results[item.resultIndex] = probeOutbound(
+-					server,
+-					item.outboundTag,
+-					timeout,
+-					targetURL,
+-					warm,
+-				)
++				results <- indexedResult{item.resultIndex, probe(server, item.outboundTag)}
+ 			}
+ 		}()
+ 	}
+-
+-	for _, item := range prepared {
+-		jobs <- item
++	for range prepared {
++		done := <-results
++		report(done.index, done.result)
+ 	}
+-	close(jobs)
+-	workers.Wait()
+-
+-	return results, nil
++	return nil
+ }
+ 
+ func validatePingBatchRequest(
+@@ -376,8 +391,27 @@ func probeOutbound(
+ 	warm bool,
+ ) PingBatchResult {
+ 	httpTimeout := time.Second * time.Duration(timeout)
++	transport := pingTransport(server, outboundTag, warm)
++	defer transport.CloseIdleConnections()
++	if warm {
++		return probeWarm(transport, httpTimeout, targetURL)
++	}
++
++	client := &http.Client{
++		Transport: transport,
++		Timeout:   httpTimeout,
++	}
++	delay, err := nodep.PingHTTPRequest(client, targetURL, timeout)
++	result := PingBatchResult{Success: true, Delay: delay}
++	if err != nil {
++		result = failedPingBatchResult(delay, err)
++	}
++	return result
++}
++
++func pingTransport(server *core.Instance, outboundTag string, warm bool) *http.Transport {
+ 	var dialed atomic.Bool
+-	transport := &http.Transport{
++	return &http.Transport{
+ 		DisableKeepAlives: !warm,
+ 		DialContext: func(
+ 			ctx context.Context,
+@@ -398,21 +432,6 @@ func probeOutbound(
+ 			return core.Dial(ctx, server, destination)
+ 		},
+ 	}
+-	defer transport.CloseIdleConnections()
+-	if warm {
+-		return probeWarm(transport, httpTimeout, targetURL)
+-	}
+-
+-	client := &http.Client{
+-		Transport: transport,
+-		Timeout:   httpTimeout,
+-	}
+-	delay, err := nodep.PingHTTPRequest(client, targetURL, timeout)
+-	result := PingBatchResult{Success: true, Delay: delay}
+-	if err != nil {
+-		result = failedPingBatchResult(delay, err)
+-	}
+-	return result
+ }
+ 
+ // probeWarm sends both requests through the transport, so a redirect is the
+@@ -426,18 +445,20 @@ func probeWarm(
+ 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+ 	defer cancel()
+ 
+-	if result := timeHead(ctx, transport, targetURL); !result.Success {
++	if result := timeRequest(ctx, transport, http.MethodHead, targetURL); !result.Success {
+ 		return result
+ 	}
+-	return timeHead(ctx, transport, targetURL)
++	return timeRequest(ctx, transport, http.MethodHead, targetURL)
+ }
+ 
+-func timeHead(
++// timeRequest reads the answer to its end.
++func timeRequest(
+ 	ctx context.Context,
+ 	transport http.RoundTripper,
++	method string,
+ 	targetURL string,
+ ) PingBatchResult {
+-	request, err := http.NewRequestWithContext(ctx, http.MethodHead, targetURL, nil)
++	request, err := http.NewRequestWithContext(ctx, method, targetURL, nil)
+ 	if err != nil {
+ 		return failedPingBatchResult(nodep.PingDelayError, err)
+ 	}
+@@ -447,13 +468,16 @@ func timeHead(
+ 	}
+ 	start := time.Now()
+ 	response, err := transport.RoundTrip(request)
++	if err == nil {
++		_, err = io.Copy(io.Discard, response.Body)
++		response.Body.Close()
++	}
+ 	if err != nil {
+ 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+ 			return failedPingBatchResult(nodep.PingDelayTimeout, err)
+ 		}
+ 		return failedPingBatchResult(nodep.PingDelayError, err)
+ 	}
+-	response.Body.Close()
+ 	return PingBatchResult{Success: true, Delay: time.Since(start).Milliseconds()}
+ }
+ 
+diff --git a/xray/ping_each.go b/xray/ping_each.go
+new file mode 100644
+index 0000000..db1d946
+--- /dev/null
++++ b/xray/ping_each.go
+@@ -0,0 +1,41 @@
++package xray
++
++import (
++	"context"
++	"net/http"
++	"time"
++
++	"github.com/xtls/xray-core/core"
++)
++
++// More at a time would make a slow network measure itself.
++const pingEachWorkers = 10
++
++// PingEach measures any number of items and reports each result once, one at a
++// time, as soon as it is known. It returns after the last one. The result is the
++// time of the second of two HEAD requests on one connection or, with full, of a
++// whole GET request on a new connection.
++func PingEach(
++	items []PingBatchItem,
++	timeout int,
++	targetURL string,
++	full bool,
++	report func(index int, result PingBatchResult),
++) error {
++	// The limit of a batch does not apply here.
++	if err := validatePingBatchRequest(items[:min(len(items), maxPingBatchConfigs)], timeout, targetURL); err != nil {
++		return err
++	}
++	return pingItems(items, pingEachWorkers,
++		func(server *core.Instance, outboundTag string) PingBatchResult {
++			if !full {
++				return probeOutbound(server, outboundTag, timeout, targetURL, true)
++			}
++			transport := pingTransport(server, outboundTag, false)
++			ctx, cancel := context.WithTimeout(context.Background(), time.Second*time.Duration(timeout))
++			defer cancel()
++			return timeRequest(ctx, transport, http.MethodGet, targetURL)
++		},
++		report,
++	)
++}
+diff --git a/xray/ping_each_test.go b/xray/ping_each_test.go
+new file mode 100644
+index 0000000..f310369
+--- /dev/null
++++ b/xray/ping_each_test.go
+@@ -0,0 +1,165 @@
++package xray
++
++import (
++	"fmt"
++	"io"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++type pingEachReport struct {
++	index  int
++	result PingBatchResult
++	after  time.Duration
++}
++
++func pingEach(t *testing.T, configs []string, timeout int, url string, full bool) []pingEachReport {
++	t.Helper()
++	items := make([]PingBatchItem, len(configs))
++	for i, config := range configs {
++		items[i] = PingBatchItem{XrayJSON: config}
++	}
++	var reports []pingEachReport
++	var running atomic.Bool
++	started := time.Now()
++	err := PingEach(items, timeout, url, full, func(index int, result PingBatchResult) {
++		if running.Swap(true) {
++			t.Error("two reports at a time")
++		}
++		reports = append(reports, pingEachReport{index, result, time.Since(started)})
++		time.Sleep(time.Millisecond)
++		running.Store(false)
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	return reports
++}
++
++const freedomPing = `{"outbounds":[{"protocol":"freedom","tag":"proxy"}]}`
++
++func TestPingEachDoesNotWaitForASilentServer(t *testing.T) {
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) }))
++	defer server.Close()
++	silent, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer silent.Close()
++	hanging := fmt.Sprintf(`{"outbounds":[{"protocol":"socks","tag":"proxy","settings":{"address":"127.0.0.1","port":%d}}]}`, silent.Addr().(*net.TCPAddr).Port)
++
++	reports := pingEach(t, []string{hanging, freedomPing}, 2, server.URL, false)
++
++	if len(reports) != 2 || reports[0].index != 1 || !reports[0].result.Success || reports[0].after > time.Second {
++		t.Fatalf("the server that answers must come first: %+v", reports)
++	}
++	if reports[1].index != 0 || reports[1].result.Success {
++		t.Fatalf("the silent server must fail: %+v", reports)
++	}
++}
++
++func TestPingEachTakesManyAndOnlySomeAtATime(t *testing.T) {
++	var now, most atomic.Int32
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		n := now.Add(1)
++		for old := most.Load(); n > old && !most.CompareAndSwap(old, n); old = most.Load() {
++		}
++		time.Sleep(50 * time.Millisecond)
++		now.Add(-1)
++		w.WriteHeader(http.StatusNoContent)
++	}))
++	defer server.Close()
++	configs := make([]string, 25)
++	for i := range configs {
++		configs[i] = freedomPing
++	}
++
++	reports := pingEach(t, configs, 5, server.URL, false)
++
++	seen := make(map[int]bool)
++	for _, report := range reports {
++		if !report.result.Success {
++			t.Errorf("%d: %s", report.index, report.result.Error)
++		}
++		seen[report.index] = true
++	}
++	if len(reports) != 25 || len(seen) != 25 {
++		t.Fatalf("%d reports about %d servers, want 25", len(reports), len(seen))
++	}
++	if got := most.Load(); got < 2 || got > pingEachWorkers {
++		t.Fatalf("%d requests at a time, want 2..%d", got, pingEachWorkers)
++	}
++}
++
++func TestPingEachRequests(t *testing.T) {
++	for _, test := range []struct {
++		full        bool
++		methods     string
++		read        int
++		connections int
++	}{{false, "HEAD HEAD", 0, 1}, {true, "GET", 100_000, 1}} {
++		var mu sync.Mutex
++		var methods string
++		connections := map[string]bool{}
++		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			mu.Lock()
++			if methods != "" {
++				methods += " "
++			}
++			methods += r.Method
++			connections[r.RemoteAddr] = true
++			mu.Unlock()
++			if r.Method == http.MethodGet {
++				// The page is not over with its beginning.
++				w.Write(make([]byte, 50_000))
++				w.(http.Flusher).Flush()
++				time.Sleep(300 * time.Millisecond)
++				w.Write(make([]byte, 50_000))
++			}
++		}))
++		reports := pingEach(t, []string{freedomPing}, 5, server.URL, test.full)
++		server.Close()
++		if len(reports) != 1 || !reports[0].result.Success {
++			t.Fatalf("full %v: %+v", test.full, reports)
++		}
++		if methods != test.methods || len(connections) != test.connections {
++			t.Errorf("full %v: %q on %d connections, want %q on %d", test.full, methods, len(connections), test.methods, test.connections)
++		}
++		if delay := reports[0].result.Delay; test.full != (delay >= 300) {
++			t.Errorf("full %v: %d ms", test.full, delay)
++		}
++	}
++}
++
++func TestPingEachSkipsABrokenConfig(t *testing.T) {
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "") }))
++	defer server.Close()
++	reports := pingEach(t, []string{`{"outbounds":[]}`, freedomPing, `nonsense`}, 5, server.URL, false)
++	if len(reports) != 3 {
++		t.Fatalf("%+v", reports)
++	}
++	for _, report := range reports {
++		if report.result.Success != (report.index == 1) {
++			t.Errorf("%+v", report)
++		}
++	}
++}
++
++func TestPingEachRejectsAnInvalidRequest(t *testing.T) {
++	report := func(int, PingBatchResult) { t.Error("nothing to report") }
++	item := []PingBatchItem{{XrayJSON: freedomPing}}
++	for name, err := range map[string]error{
++		"no configs": PingEach(nil, 5, "http://127.0.0.1/", false, report),
++		"no timeout": PingEach(item, 0, "http://127.0.0.1/", false, report),
++		"no url":     PingEach(item, 5, "ftp://127.0.0.1/", false, report),
++	} {
++		if err == nil {
++			t.Errorf("%s: accepted", name)
++		}
++	}
++}

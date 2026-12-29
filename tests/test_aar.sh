@@ -20,6 +20,8 @@ has "registerDialerController" "void registerDialerController(libXray.DialerCont
 has "setDNS" "void setDNS(libXray.DialerController, java.lang.String) throws java.lang.Exception" "$lib"
 has "resetDNS" "void resetDNS()" "$lib"
 has "protectFd" "boolean protectFd(long)" "$dc"
+has "pingEach" "void pingEach(java.lang.String, libXray.PingListener) throws java.lang.Exception" "$lib"
+has "onPing" "void onPing(long, long)" "$(javap -cp "$tmp/classes.jar" libXray.PingListener 2>&1)"
 . "$root/versions.env"
 check "core version inside" 1 "$(( $(strings -n 5 "$tmp/jni/arm64-v8a/libgojni.so" 2>/dev/null | grep -c "nc\.$NC_REV-${XRAY_SHA:0:7}") > 0 ))"
 echo "     size: $(du -h "$aar" 2>/dev/null | cut -f1), arm64 library: $(du -h "$tmp/jni/arm64-v8a/libgojni.so" 2>/dev/null | cut -f1)"
