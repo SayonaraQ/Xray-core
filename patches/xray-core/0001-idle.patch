@@ -1,0 +1,578 @@
+Check the servers rarely while the device is idle
+
+Upstream: none, this is only ours: a server or a desktop has no screen to turn off.
+Why: on a phone the observers wake the radio every ten seconds, also in a pocket at night: up to 60 MB an hour
+  with a heavy page to check, and the battery. The app calls SetIdle when the screen turns off and on. In an idle
+  process there is one check of all servers in five minutes, or in a minute if somebody connects meanwhile.
+  CheckNow is for a change of the network: nobody has to wait for the next check then.
+Test: app/observatory/pace_test.go, app/observatory/burst/idle_test.go (go test ./app/observatory/...).
+Remove when: the core itself can pause its checks.
+On the wire: the same requests, only fewer of them. Without SetIdle(true) nothing changes.
+
+diff --git a/app/observatory/burst/burstobserver.go b/app/observatory/burst/burstobserver.go
+index f2c6c2f..eaa6ae2 100644
+--- a/app/observatory/burst/burstobserver.go
++++ b/app/observatory/burst/burstobserver.go
+@@ -24,6 +24,7 @@ type Observer struct {
+ }
+ 
+ func (o *Observer) GetObservation(ctx context.Context) (proto.Message, error) {
++	o.hp.pace.Want()
+ 	return &observatory.ObservationResult{Status: o.createResult()}, nil
+ }
+ 
+diff --git a/app/observatory/burst/healthping.go b/app/observatory/burst/healthping.go
+index ef3ab12..a110b64 100644
+--- a/app/observatory/burst/healthping.go
++++ b/app/observatory/burst/healthping.go
+@@ -8,6 +8,7 @@ import (
+ 	"sync/atomic"
+ 	"time"
+ 
++	"github.com/xtls/xray-core/app/observatory"
+ 	"github.com/xtls/xray-core/app/routing"
+ 	"github.com/xtls/xray-core/common/dice"
+ 	"github.com/xtls/xray-core/common/errors"
+@@ -31,6 +32,7 @@ type HealthPing struct {
+ 	dispatcher    routing.Dispatcher
+ 	access        sync.Mutex
+ 	ticker        *time.Ticker
++	pace          *observatory.Pace
+ 
+ 	Settings *HealthPingSettings
+ 	Results  map[string]*HealthPingRTTS
+@@ -84,6 +86,7 @@ func NewHealthPing(ctx context.Context, dispatcher routing.Dispatcher, config *H
+ 		dispatcher: dispatcher,
+ 		Settings:   settings,
+ 		Results:    nil,
++		pace:       observatory.NewPace(),
+ 	}
+ }
+ 
+@@ -133,6 +136,16 @@ func (h *HealthPing) StartScheduler(selector func() ([]string, error)) {
+ 			}
+ 		}
+ 	}()
++
++	// While the process is idle the schedule above makes no checks and this one makes all of them at once.
++	// Results live for two intervals: the next ones must come earlier.
++	go func() {
++		for h.pace.Wait(h.ctx, 0, min(observatory.IdleInterval, interval*3/2)) {
++			if tags, err := selector(); err == nil {
++				h.Check(tags)
++			}
++		}
++	}()
+ }
+ 
+ // StopScheduler implements the HealthChecker
+@@ -186,6 +199,10 @@ func (h *HealthPing) doCheck(ctx context.Context, tags []string, duration time.D
+ 				if ctx.Err() != nil {
+ 					return
+ 				}
++				if duration > 0 && observatory.Idle() {
++					ch <- &rtt{handler: handler}
++					return
++				}
+ 				errors.LogDebug(ctx, "checking ", handler)
+ 				delay, err := client.MeasureDelay(ctx, h.Settings.HttpMethod)
+ 				if err == nil {
+diff --git a/app/observatory/burst/idle_test.go b/app/observatory/burst/idle_test.go
+new file mode 100644
+index 0000000..5b75439
+--- /dev/null
++++ b/app/observatory/burst/idle_test.go
+@@ -0,0 +1,99 @@
++package burst
++
++import (
++	"context"
++	"errors"
++	"sync"
++	"testing"
++	"testing/synctest"
++	"time"
++
++	"github.com/xtls/xray-core/app/observatory"
++	"github.com/xtls/xray-core/app/outbound"
++	"github.com/xtls/xray-core/app/routing"
++	"github.com/xtls/xray-core/common/log"
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/transport/internet/tagged"
++)
++
++// The usual one starts a goroutine that never ends.
++type silent struct{}
++
++func (silent) Handle(log.Message) {}
++
++type threeOutbounds struct{ outbound.Manager }
++
++func (threeOutbounds) Select([]string) []string { return []string{"one", "two", "three"} }
++
++// Every check wakes the radio of a phone, so what matters is how often there is one, not only how many of them.
++func TestBurstObserverRestsWhileIdle(t *testing.T) {
++	before := tagged.Dialer
++	defer func() { tagged.Dialer = before }()
++	log.RegisterHandler(silent{})
++	synctest.Test(t, func(t *testing.T) {
++		var lock sync.Mutex
++		var probes []time.Time
++		tagged.Dialer = func(context.Context, routing.Dispatcher, net.Destination, string) (net.Conn, error) {
++			lock.Lock()
++			defer lock.Unlock()
++			probes = append(probes, time.Now())
++			return nil, errors.New("not now")
++		}
++		after := func(d time.Duration) (count int, moments int) {
++			lock.Lock()
++			probes = nil
++			lock.Unlock()
++			time.Sleep(d)
++			synctest.Wait()
++			lock.Lock()
++			defer lock.Unlock()
++			seen := map[time.Time]bool{}
++			for _, at := range probes {
++				seen[at] = true
++			}
++			return len(probes), len(seen)
++		}
++		observer := New(context.Background(), &Config{
++			SubjectSelector: []string{"all"},
++			PingConfig:      &HealthPingConfig{Interval: int64(time.Minute), SamplingCount: 3, Timeout: int64(3 * time.Second)},
++		}, threeOutbounds{}, nil)
++		observer.Start()
++		if count, _ := after(time.Hour); count < 170 || count > 190 {
++			t.Fatalf("%d checks in an hour while awake", count)
++		}
++
++		observatory.SetIdle(true)
++		defer observatory.SetIdle(false)
++		after(3 * time.Minute)
++		count, moments := after(time.Hour)
++		if moments > 15 || count != 3*moments {
++			t.Fatalf("%d checks at %d moments in an idle hour", count, moments)
++		}
++		// The balancer would take a server without fresh results for a dead one.
++		for tag, results := range observer.hp.Results {
++			if results.getStatistics().All == 0 {
++				t.Fatalf("no fresh results of %s", tag)
++			}
++		}
++
++		observer.GetObservation(context.Background())
++		if count, _ := after(61 * time.Second); count != 3 {
++			t.Fatalf("%d checks after somebody has connected", count)
++		}
++		after(30 * time.Second)
++		observatory.SetIdle(false)
++		if count, moments := after(0); count != 3 || moments != 1 {
++			t.Fatalf("%d checks right after waking", count)
++		}
++		if count, _ := after(time.Hour); count < 170 || count > 190 {
++			t.Fatalf("%d checks in an hour after waking", count)
++		}
++
++		observatory.CheckNow()
++		if count, _ := after(0); count < 3 || count > 4 {
++			t.Fatalf("%d checks when told", count)
++		}
++		observer.Close()
++		synctest.Wait()
++	})
++}
+diff --git a/app/observatory/observer.go b/app/observatory/observer.go
+index 9d3fc88..d3a652d 100644
+--- a/app/observatory/observer.go
++++ b/app/observatory/observer.go
+@@ -30,9 +30,11 @@ type Observer struct {
+ 
+ 	ohm        outbound.Manager
+ 	dispatcher routing.Dispatcher
++	pace       *Pace
+ }
+ 
+ func (o *Observer) GetObservation(ctx context.Context) (proto.Message, error) {
++	o.pace.Want()
+ 	return &ObservationResult{Status: o.status}, nil
+ }
+ 
+@@ -49,14 +51,7 @@ func (o *Observer) Close() error {
+ }
+ 
+ func (o *Observer) sleep(d time.Duration) bool {
+-	timer := time.NewTimer(d)
+-	defer timer.Stop()
+-	select {
+-	case <-timer.C:
+-		return true
+-	case <-o.ctx.Done():
+-		return false
+-	}
++	return o.pace.Wait(o.ctx, d, IdleInterval)
+ }
+ 
+ func (o *Observer) background() {
+@@ -227,5 +222,6 @@ func New(ctx context.Context, config *Config, outboundManager outbound.Manager,
+ 		cancel:     cancel,
+ 		ohm:        outboundManager,
+ 		dispatcher: dispatcher,
++		pace:       NewPace(),
+ 	}
+ }
+diff --git a/app/observatory/pace.go b/app/observatory/pace.go
+new file mode 100644
+index 0000000..083d7a4
+--- /dev/null
++++ b/app/observatory/pace.go
+@@ -0,0 +1,148 @@
++package observatory
++
++import (
++	"context"
++	"sync"
++	"time"
++)
++
++// On a phone every check of an outbound wakes the radio, also while nobody looks at the screen. An idle process
++// checks rarely and all outbounds at once. It must not miss a server that has died either, so a connection that
++// asks for the results brings the next check closer.
++const (
++	// IdleInterval is the longest time between two checks in an idle process.
++	IdleInterval = 5 * time.Minute
++
++	idleIfWanted = time.Minute
++	// Results younger than this are good enough for whoever has just turned the screen on.
++	fresh = 10 * time.Second
++)
++
++var (
++	paceLock sync.Mutex
++	idle     bool
++	calls    int
++	waiting  = make(map[*Pace]struct{})
++)
++
++// SetIdle tells all observers of the process whether somebody uses the device now.
++func SetIdle(on bool) {
++	paceLock.Lock()
++	defer paceLock.Unlock()
++	idle = on
++	stir()
++}
++
++// Idle returns what SetIdle has been told.
++func Idle() bool {
++	paceLock.Lock()
++	defer paceLock.Unlock()
++	return idle
++}
++
++// CheckNow makes all observers of the process check without waiting for their time: the network has changed.
++func CheckNow() {
++	paceLock.Lock()
++	defer paceLock.Unlock()
++	calls++
++	stir()
++}
++
++func stir() {
++	for pace := range waiting {
++		select {
++		case pace.changed <- struct{}{}:
++		default:
++		}
++	}
++}
++
++// Pace tells one observer when to check.
++type Pace struct {
++	wanted  chan struct{}
++	changed chan struct{}
++	calls   int
++}
++
++func NewPace() *Pace {
++	paceLock.Lock()
++	defer paceLock.Unlock()
++	return &Pace{wanted: make(chan struct{}, 1), changed: make(chan struct{}, 1), calls: calls}
++}
++
++// Want says that a connection needs the results.
++func (p *Pace) Want() {
++	select {
++	case p.wanted <- struct{}{}:
++	default:
++	}
++}
++
++func (p *Pace) forget() {
++	select {
++	case <-p.wanted:
++	default:
++	}
++}
++
++// Wait returns true when it is time for the next check and false when ctx is over. The checks come every awake,
++// or only when something has happened if it is zero, and in an idle process not later than after rare.
++func (p *Pace) Wait(ctx context.Context, awake, rare time.Duration) bool {
++	defer func() {
++		paceLock.Lock()
++		delete(waiting, p)
++		paceLock.Unlock()
++	}()
++	// The last check itself may have asked for the results.
++	p.forget()
++	start := time.Now()
++	wanted, rested := false, false
++	for {
++		resting, called := p.look()
++		if called {
++			return true
++		}
++		var want <-chan struct{}
++		due := awake
++		switch {
++		case resting:
++			if awake == 0 && !rested {
++				// Until now the observer has checked by itself.
++				p.forget()
++				start = time.Now()
++			}
++			rested = true
++			due = rare
++			if wanted {
++				due = min(rare, idleIfWanted)
++			} else {
++				want = p.wanted
++			}
++			due = max(due, awake)
++		case awake == 0 && rested:
++			due = fresh
++		}
++		var timer <-chan time.Time
++		if due > 0 {
++			timer = time.After(due - time.Since(start))
++		}
++		select {
++		case <-ctx.Done():
++			return false
++		case <-p.changed:
++		case <-want:
++			wanted = true
++		case <-timer:
++			return true
++		}
++	}
++}
++
++func (p *Pace) look() (idleNow bool, called bool) {
++	paceLock.Lock()
++	defer paceLock.Unlock()
++	waiting[p] = struct{}{}
++	called = p.calls != calls
++	p.calls = calls
++	return idle, called
++}
+diff --git a/app/observatory/pace_test.go b/app/observatory/pace_test.go
+new file mode 100644
+index 0000000..c87e9d3
+--- /dev/null
++++ b/app/observatory/pace_test.go
+@@ -0,0 +1,195 @@
++package observatory
++
++import (
++	"context"
++	"errors"
++	"sync/atomic"
++	"testing"
++	"testing/synctest"
++	"time"
++
++	"github.com/xtls/xray-core/app/outbound"
++	"github.com/xtls/xray-core/app/routing"
++	"github.com/xtls/xray-core/common/log"
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/transport/internet/tagged"
++)
++
++// turns counts the checks of an observer that would make one every ten seconds.
++func turns(t *testing.T, awake time.Duration, test func(pace *Pace, turns *atomic.Int32)) {
++	synctest.Test(t, func(t *testing.T) {
++		ctx, cancel := context.WithCancel(context.Background())
++		pace := NewPace()
++		var count atomic.Int32
++		done := make(chan struct{})
++		go func() {
++			defer close(done)
++			for pace.Wait(ctx, awake, 5*time.Minute) {
++				count.Add(1)
++			}
++		}()
++		defer func() {
++			cancel()
++			<-done
++			SetIdle(false)
++		}()
++		synctest.Wait()
++		test(pace, &count)
++	})
++}
++
++func after(t *testing.T, d time.Duration, turns *atomic.Int32, want int32) {
++	t.Helper()
++	time.Sleep(d)
++	synctest.Wait()
++	if got := turns.Swap(0); got != want {
++		t.Fatalf("%d checks in %v, want %d", got, d, want)
++	}
++}
++
++func TestPaceKeepsTheIntervalWhileAwake(t *testing.T) {
++	turns(t, 10*time.Second, func(pace *Pace, turns *atomic.Int32) {
++		pace.Want()
++		after(t, time.Minute, turns, 6)
++	})
++}
++
++func TestPaceIdleChecksRarely(t *testing.T) {
++	turns(t, 10*time.Second, func(pace *Pace, turns *atomic.Int32) {
++		SetIdle(true)
++		after(t, time.Hour, turns, 12)
++	})
++}
++
++func TestPaceIdleChecksOnceAMinuteWhileSomebodyConnects(t *testing.T) {
++	turns(t, 10*time.Second, func(pace *Pace, turns *atomic.Int32) {
++		SetIdle(true)
++		time.Sleep(time.Second)
++		for range 600 {
++			pace.Want()
++			time.Sleep(time.Second)
++		}
++		after(t, 0, turns, 10)
++	})
++}
++
++func TestPaceIdleTakesOneConnectionForOneCheck(t *testing.T) {
++	turns(t, 10*time.Second, func(pace *Pace, turns *atomic.Int32) {
++		SetIdle(true)
++		time.Sleep(2 * time.Minute)
++		pace.Want()
++		after(t, time.Second, turns, 1)
++		after(t, 4*time.Minute, turns, 0)
++		after(t, time.Minute, turns, 1)
++	})
++}
++
++func TestPaceNeverChecksMoreOftenWhenIdle(t *testing.T) {
++	turns(t, 10*time.Minute, func(pace *Pace, turns *atomic.Int32) {
++		SetIdle(true)
++		pace.Want()
++		after(t, 9*time.Minute, turns, 0)
++		after(t, 2*time.Minute, turns, 1)
++	})
++}
++
++func TestPaceChecksAtOnceAfterWaking(t *testing.T) {
++	turns(t, 10*time.Second, func(pace *Pace, turns *atomic.Int32) {
++		SetIdle(true)
++		after(t, 4*time.Minute, turns, 0)
++		SetIdle(false)
++		after(t, 0, turns, 1)
++		after(t, time.Minute, turns, 6)
++	})
++}
++
++func TestPaceDoesNotRepeatAFreshCheckAfterWaking(t *testing.T) {
++	turns(t, 10*time.Second, func(pace *Pace, turns *atomic.Int32) {
++		SetIdle(true)
++		time.Sleep(3 * time.Second)
++		SetIdle(false)
++		after(t, 6*time.Second, turns, 0)
++		after(t, time.Second, turns, 1)
++	})
++}
++
++func TestPaceChecksWhenTold(t *testing.T) {
++	for _, idle := range []bool{false, true} {
++		turns(t, 10*time.Second, func(pace *Pace, turns *atomic.Int32) {
++			SetIdle(idle)
++			time.Sleep(time.Second)
++			CheckNow()
++			after(t, 0, turns, 1)
++			after(t, 9*time.Second, turns, 0)
++		})
++	}
++}
++
++func TestPaceRemembersACallThatCameDuringACheck(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		pace := NewPace()
++		CheckNow()
++		CheckNow()
++		start := time.Now()
++		pace.Wait(context.Background(), 10*time.Second, time.Minute)
++		if passed := time.Since(start); passed != 0 {
++			t.Fatalf("waited for %v", passed)
++		}
++		pace.Wait(context.Background(), 10*time.Second, time.Minute)
++		if passed := time.Since(start); passed != 10*time.Second {
++			t.Fatalf("the second one after %v", passed)
++		}
++	})
++}
++
++// An observer with a schedule of its own only wants the checks that schedule does not make.
++func TestPaceWithoutAnInterval(t *testing.T) {
++	turns(t, 0, func(pace *Pace, turns *atomic.Int32) {
++		pace.Want()
++		after(t, time.Hour, turns, 0)
++		SetIdle(true)
++		after(t, time.Minute, turns, 0)
++		SetIdle(false)
++		after(t, 0, turns, 1)
++		after(t, time.Hour, turns, 0)
++	})
++}
++
++// The usual one starts a goroutine that never ends.
++type silent struct{}
++
++func (silent) Handle(log.Message) {}
++
++type twoOutbounds struct{ outbound.Manager }
++
++func (twoOutbounds) Select([]string) []string { return []string{"one", "two"} }
++
++func TestObserverRestsWhileIdle(t *testing.T) {
++	before := tagged.Dialer
++	defer func() { tagged.Dialer = before }()
++	log.RegisterHandler(silent{})
++	synctest.Test(t, func(t *testing.T) {
++		var probes atomic.Int32
++		tagged.Dialer = func(context.Context, routing.Dispatcher, net.Destination, string) (net.Conn, error) {
++			probes.Add(1)
++			return nil, errors.New("not now")
++		}
++		observer := New(context.Background(), &Config{
++			SubjectSelector: []string{"all"}, ProbeInterval: int64(10 * time.Second), EnableConcurrency: true,
++		}, twoOutbounds{}, nil)
++		observer.Start()
++		synctest.Wait()
++		after(t, 0, &probes, 2)
++		after(t, time.Minute, &probes, 12)
++
++		SetIdle(true)
++		defer SetIdle(false)
++		after(t, time.Hour, &probes, 24)
++		time.Sleep(time.Minute)
++		observer.GetObservation(context.Background())
++		after(t, time.Second, &probes, 2)
++
++		observer.Close()
++		synctest.Wait()
++	})
++}

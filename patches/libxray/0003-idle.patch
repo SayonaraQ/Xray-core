@@ -1,0 +1,46 @@
+Tell the core that the device is idle
+
+Upstream: none, see xray-core/0001-idle.patch.
+Why: the app has to reach SetIdle and CheckNow of the observers.
+Test: idle_test.go (go test . -run SetIdle).
+Remove when: together with xray-core/0001-idle.patch.
+On the wire: nothing by itself.
+
+diff --git a/idle.go b/idle.go
+new file mode 100644
+index 0000000..3094dff
+--- /dev/null
++++ b/idle.go
+@@ -0,0 +1,9 @@
++package libXray
++
++import "github.com/xtls/xray-core/app/observatory"
++
++// SetIdle makes the checks of the servers rare while nobody uses the device.
++func SetIdle(idle bool) { observatory.SetIdle(idle) }
++
++// CheckNow checks the servers at once: the network has changed.
++func CheckNow() { observatory.CheckNow() }
+diff --git a/idle_test.go b/idle_test.go
+new file mode 100644
+index 0000000..ab42d8d
+--- /dev/null
++++ b/idle_test.go
+@@ -0,0 +1,17 @@
++package libXray
++
++import (
++	"testing"
++
++	"github.com/xtls/xray-core/app/observatory"
++)
++
++func TestSetIdleReachesTheObservers(t *testing.T) {
++	defer observatory.SetIdle(false)
++	for _, idle := range []bool{true, false} {
++		SetIdle(idle)
++		if observatory.Idle() != idle {
++			t.Fatalf("the observers do not know: %v", idle)
++		}
++	}
++}

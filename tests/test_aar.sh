@@ -20,6 +20,8 @@ has "registerDialerController" "void registerDialerController(libXray.DialerCont
 has "setDNS" "void setDNS(libXray.DialerController, java.lang.String) throws java.lang.Exception" "$lib"
 has "resetDNS" "void resetDNS()" "$lib"
 has "protectFd" "boolean protectFd(long)" "$dc"
+has "setIdle" "void setIdle(boolean)" "$lib"
+has "checkNow" "void checkNow()" "$lib"
 has "pingEach" "void pingEach(java.lang.String, libXray.PingListener) throws java.lang.Exception" "$lib"
 has "onPing" "void onPing(long, long)" "$(javap -cp "$tmp/classes.jar" libXray.PingListener 2>&1)"
 . "$root/versions.env"

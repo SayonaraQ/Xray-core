@@ -2,3 +2,5 @@
 # xray-core/*.patch goes to Xray-core, libxray/*.patch goes to libXray.
 libxray/0001-fetch.patch
 libxray/0002-ping-each.patch
+xray-core/0001-idle.patch
+libxray/0003-idle.patch
